@@ -3,61 +3,55 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Live mirror</title>
+<title>Connecting…</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
-  body { margin:0; background:#07090b; color:#e7ecf3; font:14px/1.5 system-ui,sans-serif; }
-  header { display:flex; align-items:center; gap:10px; padding:11px 15px;
-    border-bottom:1px solid #161c24; flex-wrap:wrap; }
-  header h1 { font-size:13.5px; margin:0; color:#93a0b2; }
-  #status { font-size:12px; color:#6f7c8d; }
-  .dot { width:7px; height:7px; border-radius:50%; background:#3a4452; display:inline-block; margin-right:5px; }
+  body { margin:0; min-height:100vh; display:flex; flex-direction:column; align-items:center;
+    justify-content:center; gap:16px; padding:22px; background:#0b0d10; color:#e7ecf3;
+    font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  h1 { font-size:19px; font-weight:600; margin:0; text-align:center; }
+  p { margin:0; color:#8b97a8; text-align:center; max-width:460px; font-size:13.5px; }
+  #go { padding:16px 34px; font-size:16px; font-weight:600; border:0; border-radius:12px;
+    background:#3d7bff; color:#fff; cursor:pointer; }
+  #go:disabled { opacity:.45; }
+  #status { font-size:12.5px; color:#6f7c8d; min-height:18px; text-align:center; }
+  #preview { width:100%; max-width:560px; aspect-ratio:16/9; background:#000; border-radius:12px;
+    display:none; object-fit:contain; border:1px solid #1e2530; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; justify-content:center; }
+  select, button.mini { background:#161b22; color:#c7d2e0; border:1px solid #232b36;
+    border-radius:8px; padding:7px 11px; font-size:12.5px; }
+  .dot { width:7px; height:7px; border-radius:50%; background:#3a4452; display:inline-block; }
   .dot.on { background:#35d07f; }
-  .spacer { flex:1; }
-  button { background:#151b23; color:#c7d2e0; border:1px solid #232b36;
-    border-radius:8px; padding:7px 12px; font-size:12.5px; cursor:pointer; }
-  #stage { position:relative; background:#000; height:calc(100vh - 49px); display:grid;
-    place-items:center; overflow:hidden; }
-  #video { width:100%; height:100%; object-fit:contain; background:#000; }
-  #inset { position:absolute; right:14px; bottom:14px; width:26%; max-width:230px;
-    aspect-ratio:4/3; object-fit:cover; background:#000; border-radius:10px;
-    border:1px solid #2a3340; display:none; z-index:4; cursor:pointer; }
-  #overlay { position:absolute; inset:0; display:none; place-items:center;
-    background:rgba(0,0,0,.62); cursor:pointer; z-index:5; }
-  #overlay span { padding:14px 26px; border-radius:12px; background:#3d7bff; font-weight:600; }
-  #hint { position:absolute; bottom:16px; left:50%; transform:translateX(-50%); font-size:12px; color:#56616f; }
-  #stats { font-size:11.5px; color:#4c5867; font-variant-numeric:tabular-nums; }
+  #note { font-size:12px; color:#c9963f; text-align:center; max-width:460px; display:none; }
 </style>
 </head>
 <body>
-<header>
-  <h1>LIVE MIRROR</h1>
-  <span id="status"><span class="dot" id="dot"></span> waiting for sender…</span>
-  <span class="spacer"></span>
-  <span id="stats"></span>
-  <button id="mute">Mute</button>
-  <button id="pip">PiP</button>
-  <button id="fs">Fullscreen</button>
-</header>
-<div id="stage">
-  <video id="video" playsinline autoplay muted></video>
-  <video id="inset" playsinline autoplay muted></video>
-  <audio id="audio" autoplay></audio>
-  <div id="overlay"><span>Tap for sound</span></div>
-  <div id="hint">Send the link to whoever should share.</div>
-</div>
+  <h1>Share your camera, mic and screen</h1>
+  <p>Tap once. Everything starts automatically and stays live until you close this tab.</p>
+  <div id="note"></div>
+  <button id="go">Start sharing</button>
+  <div id="status"><span class="dot" id="dot"></span> idle</div>
+  <video id="preview" playsinline autoplay muted></video>
+  <div class="row" id="tools" style="display:none">
+    <select id="quality">
+      <option value="6000000">High</option>
+      <option value="2500000" selected>Balanced</option>
+      <option value="1000000">Low data</option>
+    </select>
+    <button class="mini" id="copy">Copy link</button>
+    <button class="mini" id="stop">Stop</button>
+  </div>
 <script src="/socket.io/socket.io.js"></script>
 <script>
 const id = location.pathname.split('/').filter(Boolean).pop();
 const socket = io();
-const video = document.getElementById('video');
-const inset = document.getElementById('inset');
-const audio = document.getElementById('audio');
-const overlay = document.getElementById('overlay');
+const goBtn = document.getElementById('go');
 const statusEl = document.getElementById('status');
-const statsEl = document.getElementById('stats');
-const hint = document.getElementById('hint');
+const preview = document.getElementById('preview');
+const tools = document.getElementById('tools');
+const quality = document.getElementById('quality');
+const note = document.getElementById('note');
 
 const ICE = {
   iceServers: [
@@ -66,127 +60,173 @@ const ICE = {
   iceCandidatePoolSize: 4
 };
 
-let pc = null, pendingIce = [], lastBytes = 0, lastTs = 0, statsTimer = null;
+let pc = null, localStream = null, screenStream = null, camStream = null;
+let statsTimer = null, bitrate = 2500000, wakeLock = null;
+
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const canScreen = typeof navigator.mediaDevices?.getDisplayMedia === 'function';
 
 const setStatus = (t, live) => {
   statusEl.innerHTML = '<span class="dot' + (live ? ' on' : '') + '"></span> ' + t;
 };
 
-socket.emit('join', { room: id, role: 'viewer' });
-socket.on('dead', () => setStatus('session expired'));
+if (!canScreen) {
+  note.style.display = 'block';
+  note.textContent = isIOS
+    ? 'iPhone/iPad: iOS cannot share the screen. Your camera and mic will be sent instead.'
+    : 'This browser cannot share the screen. Camera and mic will be sent instead.';
+}
+
+goBtn.addEventListener('click', start);
+quality.addEventListener('change', () => { bitrate = +quality.value; });
+document.getElementById('copy').addEventListener('click', async () => {
+  await navigator.clipboard.writeText(location.origin + '/' + id);
+  document.getElementById('copy').textContent = 'Copied';
+  setTimeout(() => document.getElementById('copy').textContent = 'Copy link', 1500);
+});
+document.getElementById('stop').addEventListener('click', stopAll);
+
+async function start() {
+  goBtn.disabled = true;
+  goBtn.textContent = 'Starting…';
+
+  // camera + mic first, as one combined prompt, so the gesture is never lost
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    });
+  } catch (e) { camStream = null; }
+
+  // screen only where the API exists
+  if (canScreen) {
+    try {
+      screenStream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 30 } }, audio: true
+      });
+    } catch (e) { screenStream = null; }
+  }
+
+  if (!screenStream && !camStream) {
+    setStatus('No capture source available — check permissions');
+    goBtn.disabled = false;
+    goBtn.textContent = 'Try again';
+    return;
+  }
+
+  rebuildLocalStream();
+
+  preview.srcObject = localStream;
+  preview.style.display = 'block';
+  preview.play().catch(() => {});
+  tools.style.display = 'flex';
+  goBtn.textContent = 'Live';
+  setStatus(screenStream ? 'screen + camera live' : 'camera + mic live', true);
+
+  if (screenStream) {
+    screenStream.getVideoTracks()[0].addEventListener('ended', () => {
+      // drop the dead screen track, keep the camera, renegotiate
+      screenStream.getTracks().forEach((t) => t.stop());
+      screenStream = null;
+      rebuildLocalStream();
+      preview.srcObject = localStream;
+      setStatus('screen stopped — camera only', true);
+      if (pc) negotiate();
+    });
+  }
+
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+
+  socket.emit('join', { room: id, role: 'sharer' });
+}
+
+function rebuildLocalStream() {
+  localStream = new MediaStream([
+    ...(screenStream ? screenStream.getVideoTracks() : []),
+    ...(camStream ? camStream.getVideoTracks() : []),
+    ...(camStream ? camStream.getAudioTracks() : []),
+    ...(screenStream ? screenStream.getAudioTracks() : [])
+  ]);
+}
+
+socket.on('dead', () => setStatus('session expired — reload'));
 
 socket.on('peer', ({ role, event }) => {
-  if (role !== 'sharer') return;
-  if (event === 'joined') setStatus('sender connected — negotiating…', true);
-  if (event === 'left') { setStatus('sender stopped', false); closePc(); }
+  if (role !== 'viewer') return;
+  if (event === 'present' || event === 'joined') { setStatus('viewer connected', true); negotiate(); }
+  if (event === 'left') { setStatus('viewer left — waiting', true); closePc(); }
 });
 
 socket.on('signal', async (data) => {
+  if (!pc) return;
   try {
-    if (data.type === 'offer') {
-      closePc();
-      pc = new RTCPeerConnection(ICE);
-      let videos = 0;
-
-      pc.ontrack = (e) => {
-        const t = e.track;
-        if (t.kind === 'video') {
-          videos++;
-          if (videos === 1) {
-            video.srcObject = new MediaStream([t]);
-            video.play().then(() => {
-              hint.style.display = 'none';
-              if (video.muted) overlay.style.display = 'grid';
-            }).catch(() => { overlay.style.display = 'grid'; });
-          } else {
-            inset.srcObject = new MediaStream([t]);
-            inset.style.display = 'block';
-            inset.play().catch(() => {});
-          }
-        } else if (t.kind === 'audio') {
-          audio.srcObject = new MediaStream([t]);
-          audio.play().catch(() => {});
-        }
-      };
-
-      pc.onicecandidate = (e) => {
-        if (e.candidate) socket.emit('signal', { room: id, data: { type: 'ice', payload: e.candidate } });
-      };
-
-      pc.onconnectionstatechange = () => {
-        if (!pc) return;
-        if (pc.connectionState === 'connected') { setStatus('connected', true); startStats(); }
-        else if (pc.connectionState === 'failed') setStatus('connection failed', false);
-        else if (pc.connectionState === 'disconnected') setStatus('reconnecting…', true);
-      };
-
-      await pc.setRemoteDescription(data.payload);
-      for (const c of pendingIce) await pc.addIceCandidate(c).catch(() => {});
-      pendingIce = [];
-
-      const ans = await pc.createAnswer();
-      await pc.setLocalDescription(ans);
-      socket.emit('signal', { room: id, data: { type: 'answer', payload: pc.localDescription } });
-
-    } else if (data.type === 'answer') {
-      if (pc) await pc.setRemoteDescription(data.payload);
-    } else if (data.type === 'ice') {
-      if (pc && pc.remoteDescription) await pc.addIceCandidate(data.payload).catch(() => {});
-      else pendingIce.push(data.payload);
-    }
+    if (data.type === 'answer') await pc.setRemoteDescription(data.payload);
+    else if (data.type === 'ice') await pc.addIceCandidate(data.payload).catch(() => {});
   } catch (e) {}
 });
 
+async function negotiate() {
+  closePc();
+  if (!localStream) return;
+  pc = new RTCPeerConnection(ICE);
+  localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
+
+  pc.onicecandidate = (e) => {
+    if (e.candidate) socket.emit('signal', { room: id, data: { type: 'ice', payload: e.candidate } });
+  };
+
+  pc.onconnectionstatechange = () => {
+    if (!pc) return;
+    if (pc.connectionState === 'connected') { setStatus('streaming', true); applyBitrate(); startStats(); }
+    else if (pc.connectionState === 'failed') setTimeout(() => localStream && negotiate(), 2000);
+  };
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  socket.emit('signal', { room: id, data: { type: 'offer', payload: pc.localDescription } });
+}
+
+function applyBitrate() {
+  if (!pc) return;
+  const s = pc.getSenders().find((x) => x.track && x.track.kind === 'video');
+  if (!s) return;
+  const p = s.getParameters();
+  if (!p.encodings || !p.encodings.length) p.encodings = [{}];
+  p.encodings[0].maxBitrate = bitrate;
+  s.setParameters(p).catch(() => {});
+}
+
 function startStats() {
   clearInterval(statsTimer);
-  statsTimer = setInterval(async () => {
+  statsTimer = setInterval(() => {
     if (!pc) return;
-    const r = await pc.getStats().catch(() => null);
-    if (!r) return;
-    r.forEach((x) => {
-      if (x.type === 'inbound-rtp' && x.kind === 'video') {
-        const kbps = lastTs ? Math.round(((x.bytesReceived - lastBytes) * 8) / (x.timestamp - lastTs)) : 0;
-        lastBytes = x.bytesReceived; lastTs = x.timestamp;
-        statsEl.textContent = (x.frameWidth || 0) + '×' + (x.frameHeight || 0) + ' ' + kbps + 'kbps';
-      }
-    });
-  }, 1000);
+    applyBitrate();
+    pc.getStats().then((r) => r.forEach((x) => {
+      if (x.type === 'outbound-rtp' && x.kind === 'video' && x.frameWidth)
+        setStatus('streaming ' + x.frameWidth + '×' + x.frameHeight, true);
+    })).catch(() => {});
+  }, 4000);
 }
 
 function closePc() {
   clearInterval(statsTimer);
-  lastBytes = lastTs = 0;
-  statsEl.textContent = '';
-  pendingIce = [];
-  inset.srcObject = null;
-  inset.style.display = 'none';
   if (pc) { try { pc.close(); } catch (e) {} pc = null; }
 }
 
-inset.addEventListener('click', () => {
-  const a = video.srcObject, b = inset.srcObject;
-  video.srcObject = b; inset.srcObject = a;
-  video.play().catch(() => {}); inset.play().catch(() => {});
-});
-
-overlay.addEventListener('click', () => {
-  video.muted = false;
-  video.play().catch(() => {});
-  overlay.style.display = 'none';
-});
-document.getElementById('mute').addEventListener('click', (e) => {
-  const m = !audio.muted;
-  audio.muted = m; video.muted = m;
-  e.target.textContent = m ? 'Unmute' : 'Mute';
-});
-document.getElementById('pip').addEventListener('click', () => {
-  if (document.pictureInPictureElement) document.exitPictureInPicture();
-  else video.requestPictureInPicture().catch(() => {});
-});
-document.getElementById('fs').addEventListener('click', () => {
-  if (document.fullscreenElement) document.exitFullscreen();
-  else document.documentElement.requestFullscreen().catch(() => {});
-});
+function stopAll() {
+  closePc();
+  [localStream, screenStream, camStream].forEach((s) => s && s.getTracks().forEach((t) => t.stop()));
+  localStream = screenStream = camStream = null;
+  if (wakeLock) { try { wakeLock.release(); } catch (e) {} wakeLock = null; }
+  preview.srcObject = null;
+  preview.style.display = 'none';
+  tools.style.display = 'none';
+  goBtn.disabled = false;
+  goBtn.textContent = 'Start sharing';
+  setStatus('stopped', false);
+  socket.emit('join', { room: id, role: 'sharer' });
+}
 </script>
 </body>
 </html>
